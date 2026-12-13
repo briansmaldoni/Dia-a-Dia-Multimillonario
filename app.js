@@ -25,6 +25,8 @@ const appState = {
   activeUser: 'Brian',
   homeBankingTotal: 0,
   bolsaTotal: 0,
+  hbSyncedAt: null,
+  bolsaSyncedAt: null,
   diaCobro: null,
   diasRestantes: [],
   diasExcluidos: [],
@@ -43,6 +45,7 @@ let autoSyncTimer_ = null;
 let wasKeyboardOpen_ = false;
 let hbDraftDiasExcluidos_ = [];
 let hbExcludedDirty_ = false;
+let hbExpenseMode_ = 'keep';
 let isExitingApp_ = false;
 let lastAutoReloadTs_ = 0;
 let isReloadingDiario_ = false;
@@ -142,6 +145,8 @@ function purgarCacheLecturaYEstadoMemoria_() {
   } catch (e) {}
   appState.homeBankingTotal = 0;
   appState.bolsaTotal = 0;
+  appState.hbSyncedAt = null;
+  appState.bolsaSyncedAt = null;
   appState.diaCobro = null;
   appState.diasRestantes = [];
   appState.diasExcluidos = [];
@@ -471,10 +476,13 @@ function isNetworkOrTimeoutError_(err) {
          msg.includes('http error 504');
 }
 
-async function processPendingSyncQueue_() {
-  if (isProcessingSyncQueue_) return;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-  if (!getPendingSyncQueue_().length) return;
+let activeSyncQueuePromise_ = null;
+
+async function processPendingSyncQueue_(opts) {
+  if (activeSyncQueuePromise_) return activeSyncQueuePromise_;
+  if (isProcessingSyncQueue_) return Object.create(null);
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return Object.create(null);
+  if (!getPendingSyncQueue_().length) return Object.create(null);
   if (authPaused_ || !getStoredAccessKey_()) {
     if (!getStoredAccessKey_()) {
       const keyModal = document.getElementById('access-key-modal');
@@ -482,58 +490,84 @@ async function processPendingSyncQueue_() {
         openAccessKeyModal_('Ingresá tu clave de acceso para sincronizar los cambios pendientes.');
       }
     }
-    return;
+    return Object.create(null);
   }
 
-  isProcessingSyncQueue_ = true;
-  mostrarSyncToast_();
-  try {
-    while (true) {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
-      if (authPaused_ || !getStoredAccessKey_()) break;
-      const queue = getPendingSyncQueue_();
-      if (!queue.length) break;
-      const item = queue[0];
-      try {
-        const itemRes = await callBackend(item.action, item.payload);
-        savePendingSyncQueue_(getPendingSyncQueue_().filter(x => x.id !== item.id));
-        if (
-          item.action === 'guardarListaCompras' &&
-          itemRes &&
-          Array.isArray(itemRes.listaCompras) &&
-          !hasPendingShoppingBatch_() &&
-          !hasQueuedShoppingSync_()
-        ) {
-          appState.listaCompras = normalizarListaCompras_(itemRes.listaCompras);
-          guardarCacheDiarioLocal_();
-          actualizarBadgeListaCompras_();
-          const shopModal = document.getElementById('shopping-modal');
-          if (shopModal && shopModal.classList.contains('active')) renderShoppingList_();
-        }
-      } catch (err) {
-        console.error('Error procesando ítem de cola pendiente:', item, err);
-        if (isAuthError_(err)) {
-          // Preservar cola y pausar hasta que el usuario re-ingrese clave
-          authPaused_ = true;
-          handleAuthFailure_(err);
-          break;
-        } else if (isRetryableBackendError_(err)) {
-          // Conexión inestable o LOCK_TIMEOUT: preservar cola y esperar al próximo reintento
-          break;
-        } else {
-          // Error fatal en datos de la petición (ej. VALIDATION_ERROR): descartar para evitar bloqueo permanente
+  const silentCompleteToast = !!(opts && opts.silentCompleteToast);
+  const resultsBySyncId = Object.create(null);
+  let hadDiarioMutation = false;
+  let shouldRecargarDiario = false;
+
+  activeSyncQueuePromise_ = (async () => {
+    isProcessingSyncQueue_ = true;
+    mostrarSyncToast_();
+    try {
+      while (true) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+        if (authPaused_ || !getStoredAccessKey_()) break;
+        const queue = getPendingSyncQueue_();
+        if (!queue.length) break;
+        const item = queue[0];
+        try {
+          const itemRes = await callBackend(item.action, item.payload);
+          resultsBySyncId[item.id] = itemRes;
+          if (['guardarMovimiento', 'eliminarMovimiento', 'actualizarHB', 'resolverCierreDia'].includes(item.action)) {
+            hadDiarioMutation = true;
+          }
           savePendingSyncQueue_(getPendingSyncQueue_().filter(x => x.id !== item.id));
+          if (
+            item.action === 'guardarListaCompras' &&
+            itemRes &&
+            Array.isArray(itemRes.listaCompras) &&
+            !hasPendingShoppingBatch_() &&
+            !hasQueuedShoppingSync_()
+          ) {
+            appState.listaCompras = normalizarListaCompras_(itemRes.listaCompras);
+            guardarCacheDiarioLocal_();
+            actualizarBadgeListaCompras_();
+            const shopModal = document.getElementById('shopping-modal');
+            if (shopModal && shopModal.classList.contains('active')) renderShoppingList_();
+          }
+        } catch (err) {
+          console.error('Error procesando ítem de cola pendiente:', item, err);
+          if (isAuthError_(err)) {
+            // Preservar cola y pausar hasta que el usuario re-ingrese clave
+            authPaused_ = true;
+            handleAuthFailure_(err);
+            break;
+          } else if (isRetryableBackendError_(err)) {
+            // Conexión inestable o LOCK_TIMEOUT: preservar cola y esperar al próximo reintento
+            showAppToast('Fallo de red o servidor ocupado: acción guardada en cola para reintentar', true);
+            break;
+          } else {
+            // Error fatal en datos de la petición (ej. VALIDATION_ERROR): avisar y descartar para evitar bloqueo permanente
+            showAppToast('Error de sincronización: ' + (err.message || 'Datos inválidos'), true);
+            savePendingSyncQueue_(getPendingSyncQueue_().filter(x => x.id !== item.id));
+            hadDiarioMutation = true;
+          }
         }
       }
+      if (!authPaused_ && getPendingSyncQueue_().length === 0) {
+        if (!silentCompleteToast) {
+          showAppToast('Sincronización pendiente completada');
+        }
+        if (hadDiarioMutation && !hasPendingShoppingBatch_()) {
+          shouldRecargarDiario = true;
+        }
+      }
+      return resultsBySyncId;
+    } finally {
+      isProcessingSyncQueue_ = false;
+      activeSyncQueuePromise_ = null;
+      ocultarSyncToast_();
+      if (shouldRecargarDiario) {
+        recargarEstadoDiario_(false).catch(() => {});
+      }
+      maybeApplyPendingSwReload_();
     }
-    if (!authPaused_ && getPendingSyncQueue_().length === 0) {
-      showAppToast('Sincronización pendiente completada');
-    }
-  } finally {
-    isProcessingSyncQueue_ = false;
-    ocultarSyncToast_();
-    maybeApplyPendingSwReload_();
-  }
+  })();
+
+  return activeSyncQueuePromise_;
 }
 
 if (typeof window !== 'undefined' && !isAppFramed_()) {
@@ -549,65 +583,24 @@ if (typeof window !== 'undefined' && !isAppFramed_()) {
 }
 
 async function callBackendBackground(action, payload) {
-  const queue = getPendingSyncQueue_();
+  const syncId = enqueuePendingSync_(action, payload);
   const missingKey = !getStoredAccessKey_();
-  // Si hay bloqueo de auth, sin conexión u operaciones pendientes, encolar para garantizar orden FIFO
-  if (
-    (typeof navigator !== 'undefined' && navigator.onLine === false) ||
-    authPaused_ ||
-    missingKey ||
-    queue.length > 0 ||
-    pendingSyncCount > 0 ||
-    isProcessingSyncQueue_
-  ) {
-    enqueuePendingSync_(action, payload);
-    if (missingKey || authPaused_) {
-      const keyModal = document.getElementById('access-key-modal');
-      if (!keyModal || !keyModal.classList.contains('active')) {
-        openAccessKeyModal_('Ingresá tu clave de acceso para sincronizar tus movimientos guardados.');
-      }
-    } else if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      showAppToast('Sin conexión: acción guardada para sincronizar al volver en línea');
-    } else if (pendingSyncCount === 0 && !isProcessingSyncQueue_) {
-      processPendingSyncQueue_();
+  if (missingKey || authPaused_) {
+    const keyModal = document.getElementById('access-key-modal');
+    if (!keyModal || !keyModal.classList.contains('active')) {
+      openAccessKeyModal_('Ingresá tu clave de acceso para sincronizar tus movimientos guardados.');
     }
     return null;
   }
-
-  let failedRetryable = false;
-  pendingSyncCount++;
-  mostrarSyncToast_();
-  try {
-    const res = await callBackend(action, payload);
-    return res;
-  } catch (err) {
-    console.error('Error en sync background (' + action + '):', err);
-    if (isAuthError_(err)) {
-      failedRetryable = true;
-      enqueuePendingSync_(action, payload);
-      if (!authPaused_) handleAuthFailure_(err);
-      return null;
-    }
-    if (isRetryableBackendError_(err)) {
-      failedRetryable = true;
-      enqueuePendingSync_(action, payload);
-      showAppToast('Fallo de red o servidor ocupado: acción guardada en cola para reintentar', true);
-      return null;
-    }
-    showAppToast('Error de sincronización: ' + (err.message || 'Fallo de red'), true);
-    throw err;
-  } finally {
-    pendingSyncCount--;
-    if (pendingSyncCount <= 0) {
-      pendingSyncCount = 0;
-      ocultarSyncToast_();
-      if (!failedRetryable && !authPaused_ && getStoredAccessKey_() && getPendingSyncQueue_().length > 0 && !isProcessingSyncQueue_) {
-        processPendingSyncQueue_();
-      } else {
-        maybeApplyPendingSwReload_();
-      }
-    }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    showAppToast('Sin conexión: acción guardada para sincronizar al volver en línea');
+    return null;
   }
+
+  const resultsBySyncId = await processPendingSyncQueue_({ silentCompleteToast: true });
+  return resultsBySyncId && Object.prototype.hasOwnProperty.call(resultsBySyncId, syncId)
+    ? resultsBySyncId[syncId]
+    : null;
 }
 
 function showAppToast(message, isError = false, durationMs = 3500) {
@@ -631,7 +624,7 @@ function mostrarSyncToast_() {
 }
 
 function ocultarSyncToast_() {
-  if (pendingSyncCount > 0) return;
+  if (pendingSyncCount > 0 || isProcessingSyncQueue_) return;
   const el = document.getElementById('sync-toast');
   if (el) el.classList.remove('active');
 }
@@ -1454,36 +1447,106 @@ function esDiaExcluido_(fechaISO, excluidosOverride) {
   return fuente.includes(fechaISO);
 }
 
-function calcularComposicion_(hbOverride, bolsaOverride, excluidosOverride) {
+function resolverRepartoConPisoCero_(diasActivos, liquidHB, gastosPorFecha) {
+  const dias = Array.isArray(diasActivos) ? diasActivos.slice() : [];
+  const disponiblePorFecha = {};
+  const saturados = {};
+  if (!dias.length) {
+    return { nivelAgua: 0, disponiblePorFecha: disponiblePorFecha, saturados: saturados };
+  }
+
+  const gastos = gastosPorFecha || {};
+  if (Math.abs(liquidHB) <= 1e-9) {
+    dias.forEach(f => {
+      disponiblePorFecha[f] = 0;
+      saturados[f] = (Number(gastos[f]) || 0) > 1e-9;
+    });
+    return { nivelAgua: 0, disponiblePorFecha: disponiblePorFecha, saturados: saturados };
+  }
+
+  if (liquidHB < 0) {
+    let sumaGastos = 0;
+    dias.forEach(f => { sumaGastos += Number(gastos[f]) || 0; });
+    const nivel = (liquidHB + sumaGastos) / dias.length;
+    dias.forEach(f => {
+      disponiblePorFecha[f] = nivel - (Number(gastos[f]) || 0);
+      saturados[f] = false;
+    });
+    return { nivelAgua: nivel, disponiblePorFecha: disponiblePorFecha, saturados: saturados };
+  }
+
+  let activos = dias.slice();
+  let nivelAgua = 0;
+  while (activos.length > 0) {
+    let sumaGastos = 0;
+    for (let i = 0; i < activos.length; i++) {
+      sumaGastos += Number(gastos[activos[i]]) || 0;
+    }
+    nivelAgua = (liquidHB + sumaGastos) / activos.length;
+    const restantes = [];
+    let huboSaturado = false;
+    for (let i = 0; i < activos.length; i++) {
+      const f = activos[i];
+      const g = Number(gastos[f]) || 0;
+      if (g >= nivelAgua - 1e-9) {
+        saturados[f] = true;
+        huboSaturado = true;
+      } else {
+        restantes.push(f);
+      }
+    }
+    if (!huboSaturado) break;
+    activos = restantes;
+  }
+
+  dias.forEach(f => {
+    if (saturados[f]) {
+      disponiblePorFecha[f] = 0;
+    } else {
+      disponiblePorFecha[f] = Math.max(0, nivelAgua - (Number(gastos[f]) || 0));
+    }
+  });
+
+  return { nivelAgua: nivelAgua, disponiblePorFecha: disponiblePorFecha, saturados: saturados };
+}
+
+function calcularComposicion_(hbOverride, bolsaOverride, excluidosOverride, opts) {
+  const ignorarGastos = !!(opts && opts.ignorarGastos);
   const dias = getDiasActivos_(excluidosOverride);
-  const activeSet = new Set(dias);
-  const hbVal = hbOverride !== undefined ? hbOverride : appState.homeBankingTotal;
-  const bolsaVal = bolsaOverride !== undefined ? bolsaOverride : appState.bolsaTotal;
+  const hbVal = Number(hbOverride !== undefined ? hbOverride : appState.homeBankingTotal) || 0;
+  const bolsaRaw = Number(bolsaOverride !== undefined ? bolsaOverride : appState.bolsaTotal) || 0;
+  const bolsaVal = Math.max(0, bolsaRaw);
   const liquidHB = hbVal - bolsaVal;
   const gastosPorFecha = {};
   (appState.diasRestantes || []).forEach(f => { gastosPorFecha[f] = 0; });
 
-  let gastosEnPeriodo = 0;
-  appState.movimientos.forEach(m => {
-    if (m.fromBag) return;
-    const fechas = normalizarFechas_(m.fechasAfectadas);
-    fechas.forEach(f => {
-      if (Object.prototype.hasOwnProperty.call(gastosPorFecha, f)) {
-        gastosPorFecha[f] += m.montoPorFecha;
-      }
-      if (activeSet.has(f)) {
-        gastosEnPeriodo += m.montoPorFecha;
-      }
+  if (!ignorarGastos) {
+    appState.movimientos.forEach(m => {
+      if (!m || m.fromBag) return;
+      const fechas = normalizarFechas_(m.fechasAfectadas);
+      fechas.forEach(f => {
+        if (Object.prototype.hasOwnProperty.call(gastosPorFecha, f)) {
+          gastosPorFecha[f] += m.montoPorFecha;
+        }
+      });
     });
-  });
+  }
 
-  const objetivoBase = dias.length > 0 ? (liquidHB + gastosEnPeriodo) / dias.length : 0;
-  return { objetivoBase: objetivoBase, gastosPorFecha: gastosPorFecha };
+  const reparto = resolverRepartoConPisoCero_(dias, liquidHB, gastosPorFecha);
+  return {
+    objetivoBase: reparto.nivelAgua,
+    gastosPorFecha: gastosPorFecha,
+    disponiblePorFecha: reparto.disponiblePorFecha,
+    saturados: reparto.saturados
+  };
 }
 
 function presupuestoParaFecha_(fechaISO, compPrevia) {
   if (esDiaExcluido_(fechaISO)) return 0;
   const comp = compPrevia || calcularComposicion_();
+  if (comp && comp.disponiblePorFecha && Object.prototype.hasOwnProperty.call(comp.disponiblePorFecha, fechaISO)) {
+    return comp.disponiblePorFecha[fechaISO];
+  }
   return comp.objetivoBase - (comp.gastosPorFecha[fechaISO] || 0);
 }
 
@@ -1578,6 +1641,8 @@ function guardarCacheDiarioLocal_() {
     localStorage.setItem('cached_diario_state', JSON.stringify({
       homeBankingTotal: appState.homeBankingTotal,
       bolsaTotal: appState.bolsaTotal,
+      hbSyncedAt: appState.hbSyncedAt,
+      bolsaSyncedAt: appState.bolsaSyncedAt,
       diaCobro: appState.diaCobro,
       diasRestantes: appState.diasRestantes,
       diasExcluidos: appState.diasExcluidos,
@@ -1622,6 +1687,7 @@ function cerrarSubvistasTarjetaExcepto_(keepId) {
     if (id === 'hb-modal') {
       resetVaciarBolsaConfirm_();
       hbExcludedDirty_ = false;
+      hbExpenseMode_ = 'keep';
       setMoneyValue('hb-update-amount', '');
       setMoneyValue('hb-bolsa-input', '');
     }
@@ -1650,6 +1716,7 @@ function toggleHbModal(show) {
   } else {
     resetVaciarBolsaConfirm_();
     hbExcludedDirty_ = false;
+    hbExpenseMode_ = 'keep';
     setMoneyValue('hb-update-amount', '');
     setMoneyValue('hb-bolsa-input', '');
     if (modal) {
@@ -1743,20 +1810,51 @@ function obtenerMontoInputOActual_(inputId, fallbackVal) {
   return tieneEdicionMonto_(inputId) ? getMoneyValue(inputId) : fallbackVal;
 }
 
+function setHbExpensesMode_(mode) {
+  hbExpenseMode_ = mode === 'clear' ? 'clear' : 'keep';
+  actualizarResumenHbModal_();
+}
+
 function actualizarResumenHbModal_() {
+  const tieneHb = tieneEdicionMonto_('hb-update-amount');
   const hbEfectivo = obtenerMontoInputOActual_('hb-update-amount', appState.homeBankingTotal);
   const bolsaEfectiva = obtenerMontoInputOActual_('hb-bolsa-input', appState.bolsaTotal);
+  const limpiarActivo = tieneHb && hbExpenseMode_ === 'clear';
+
+  const modeBox = document.getElementById('hb-expenses-mode-box');
+  if (modeBox) {
+    modeBox.classList.toggle('hidden', !tieneHb);
+  }
+  const btnKeep = document.getElementById('btn-hb-keep-tx');
+  const btnClear = document.getElementById('btn-hb-clear-tx');
+  if (btnKeep) btnKeep.setAttribute('aria-pressed', limpiarActivo ? 'false' : 'true');
+  if (btnClear) btnClear.setAttribute('aria-pressed', limpiarActivo ? 'true' : 'false');
 
   const hoyStr = hoyISO_();
-  const compEfectiva = calcularComposicion_(hbEfectivo, bolsaEfectiva, hbDraftDiasExcluidos_);
+  const mananaStr = formatearFechaISOLocal_(sumarDiasLocal_(new Date(), 1));
+  const compEfectiva = calcularComposicion_(hbEfectivo, bolsaEfectiva, hbDraftDiasExcluidos_, { ignorarGastos: limpiarActivo });
   const disponibleHoy = esDiaExcluido_(hoyStr, hbDraftDiasExcluidos_)
     ? 0
-    : (compEfectiva.objetivoBase - (compEfectiva.gastosPorFecha[hoyStr] || 0));
+    : (Object.prototype.hasOwnProperty.call(compEfectiva.disponiblePorFecha, hoyStr)
+        ? compEfectiva.disponiblePorFecha[hoyStr]
+        : (compEfectiva.objetivoBase - (compEfectiva.gastosPorFecha[hoyStr] || 0)));
+  const mananaEnPeriodo = (appState.diasRestantes || []).indexOf(mananaStr) !== -1;
+  const disponibleManana = esDiaExcluido_(mananaStr, hbDraftDiasExcluidos_)
+    ? 0
+    : (Object.prototype.hasOwnProperty.call(compEfectiva.disponiblePorFecha, mananaStr)
+        ? compEfectiva.disponiblePorFecha[mananaStr]
+        : (compEfectiva.objetivoBase - (compEfectiva.gastosPorFecha[mananaStr] || 0)));
 
+  const labelEl = document.getElementById('hb-preview-daily-label');
   const simpleEl = document.getElementById('hb-preview-daily-simple');
   const hoyEl = document.getElementById('hb-preview-today-left');
+  const mananaRow = document.getElementById('hb-preview-tomorrow-row');
+  const mananaEl = document.getElementById('hb-preview-tomorrow-left');
+  if (labelEl) labelEl.textContent = limpiarActivo ? 'Por día (limpio):' : 'Base diaria (con gastos):';
   if (simpleEl) simpleEl.textContent = formatearMoneda_(compEfectiva.objetivoBase);
   if (hoyEl) hoyEl.textContent = formatearMoneda_(disponibleHoy);
+  if (mananaRow) mananaRow.classList.toggle('hidden', !mananaEnPeriodo);
+  if (mananaEl && mananaEnPeriodo) mananaEl.textContent = formatearMoneda_(disponibleManana);
 }
 
 function refrescarVistaHbModalSiAbierto_() {
@@ -1779,7 +1877,7 @@ function resetVaciarBolsaConfirm_() {
   const btn = document.getElementById('btn-vaciar-bolsa');
   if (btn) {
     btn.textContent = 'Vaciar ahorros';
-    btn.classList.remove('bg-[#d31818]', 'hover:bg-[#b91c1c]');
+    btn.classList.remove('hb-vaciar-confirm');
     btn.classList.add('bg-white/15', 'hover:bg-white/25');
   }
 }
@@ -1787,6 +1885,7 @@ function resetVaciarBolsaConfirm_() {
 function prepararHbModal_() {
   resetVaciarBolsaConfirm_();
   hbExcludedDirty_ = false;
+  hbExpenseMode_ = 'keep';
   hbDraftDiasExcluidos_ = getDiasExcluidosEnPeriodo_().slice();
   setMoneyValue('hb-update-amount', '');
   setMoneyValue('hb-bolsa-input', '');
@@ -1799,14 +1898,91 @@ attachMoneyInput('hb-update-amount', actualizarResumenHbModal_);
 attachMoneyInput('hb-bolsa-input', actualizarResumenHbModal_);
 attachMoneyInput('tx-amount', () => {});
 
+function generarTimestampPostSyncLocal_() {
+  let maxMs = Date.now();
+  const hbMs = appState.hbSyncedAt ? Date.parse(String(appState.hbSyncedAt)) : NaN;
+  const bolsaMs = appState.bolsaSyncedAt ? Date.parse(String(appState.bolsaSyncedAt)) : NaN;
+  if (Number.isFinite(hbMs) && hbMs >= maxMs) maxMs = hbMs + 1;
+  if (Number.isFinite(bolsaMs) && bolsaMs >= maxMs) maxMs = bolsaMs + 1;
+  return new Date(maxMs).toISOString();
+}
+
+function esMovimientoPrevioASyncHb_(mov) {
+  if (!mov) return false;
+  if (typeof mov._postHbSync === 'boolean') return !mov._postHbSync;
+  const sync = String(appState.hbSyncedAt || '').trim();
+  if (!sync) return false;
+  const stamp = String(mov.creadoEn || '').trim();
+  return !stamp || stamp <= sync;
+}
+
+function esMovimientoPrevioASyncBolsa_(mov) {
+  if (!mov || !mov.fromBag) return false;
+  if (typeof mov._postBolsaSync === 'boolean') return !mov._postBolsaSync;
+  const hb = String(appState.hbSyncedAt || '').trim();
+  const bolsa = String(appState.bolsaSyncedAt || '').trim();
+  const eff = !hb ? bolsa : (!bolsa ? hb : (hb > bolsa ? hb : bolsa));
+  if (!eff) return false;
+  const stamp = String(mov.bolsaAplicadoEn || mov.creadoEn || '').trim();
+  return !stamp || stamp <= eff;
+}
+
+function silenciarMovimientosPendientesEnCola_() {
+  try {
+    const queue = getPendingSyncQueue_();
+    let changed = false;
+    queue.forEach(item => {
+      if (!item || !item.payload || typeof item.payload !== 'object') return;
+      if ((item.action === 'guardarMovimiento' || item.action === 'eliminarMovimiento') && !item.payload.fromBag && !item.payload.silencioso) {
+        item.payload.silencioso = true;
+        changed = true;
+      }
+    });
+    if (changed) savePendingSyncQueue_(queue);
+  } catch (e) {}
+}
+
 function aplicarYGuardarHbYBolsa_(updatesLocal, payloadBackend) {
   ++diarioLoadToken_;
 
-  if (Object.prototype.hasOwnProperty.call(updatesLocal, 'homeBankingTotal')) {
+  const ahoraIso = generarTimestampPostSyncLocal_();
+  const tieneHb = Object.prototype.hasOwnProperty.call(updatesLocal, 'homeBankingTotal');
+  const tieneBolsa = Object.prototype.hasOwnProperty.call(updatesLocal, 'bolsaTotal');
+  const limpiarGastos = Boolean(tieneHb && payloadBackend && payloadBackend.limpiarGastos === true);
+
+  if (tieneHb) {
     appState.homeBankingTotal = updatesLocal.homeBankingTotal;
+    appState.hbSyncedAt = ahoraIso;
+    appState.movimientos.forEach(m => {
+      if (!m) return;
+      m._postHbSync = false;
+      if (m.fromBag) m._postBolsaSync = false;
+    });
+    if (limpiarGastos) {
+      appState.movimientos = appState.movimientos.filter(m => m && m.fromBag);
+      appState.lastProcessedDate = hoyISO_();
+      cierreDiaPendiente = null;
+      const dayModal = document.getElementById('day-change-modal');
+      if (dayModal) dayModal.classList.remove('active');
+      silenciarMovimientosPendientesEnCola_();
+    } else {
+      const ayerStr = formatearFechaISOLocal_(sumarDiasLocal_(new Date(), -1));
+      const lp = String(appState.lastProcessedDate || '').trim();
+      const cutoffPasado = (lp && lp < ayerStr) ? lp : ayerStr;
+      appState.movimientos = appState.movimientos.filter(m => {
+        if (!m || m.fromBag) return true;
+        const fechas = normalizarFechas_(m.fechasAfectadas);
+        if (!fechas.length) return true;
+        return !fechas.every(f => f <= cutoffPasado);
+      });
+    }
   }
-  if (Object.prototype.hasOwnProperty.call(updatesLocal, 'bolsaTotal')) {
+  if (tieneBolsa) {
     appState.bolsaTotal = updatesLocal.bolsaTotal;
+    appState.bolsaSyncedAt = ahoraIso;
+    appState.movimientos.forEach(m => {
+      if (m && m.fromBag) m._postBolsaSync = false;
+    });
   }
   if (Object.prototype.hasOwnProperty.call(updatesLocal, 'diasExcluidos')) {
     const periodoSet = new Set(appState.diasRestantes || []);
@@ -1814,6 +1990,7 @@ function aplicarYGuardarHbYBolsa_(updatesLocal, payloadBackend) {
     appState.diasExcluidos = normalizarDiasExcluidosLocal_(historicos.concat(updatesLocal.diasExcluidos));
   }
   hbExcludedDirty_ = false;
+  hbExpenseMode_ = 'keep';
   setMoneyValue('hb-update-amount', '');
   setMoneyValue('hb-bolsa-input', '');
   guardarCacheDiarioLocal_();
@@ -1834,12 +2011,14 @@ async function saveHbAmount() {
     return;
   }
 
+  const limpiarGastos = Boolean(tieneHb && hbExpenseMode_ === 'clear');
   const updatesLocal = {};
   const payloadBackend = {};
   if (tieneHb) {
     const valHb = getMoneyValue('hb-update-amount');
     updatesLocal.homeBankingTotal = valHb;
     payloadBackend.homeBankingTotal = valHb;
+    if (limpiarGastos) payloadBackend.limpiarGastos = true;
   }
   if (tieneBolsa) {
     const valBolsa = getMoneyValue('hb-bolsa-input');
@@ -1853,7 +2032,13 @@ async function saveHbAmount() {
   }
 
   aplicarYGuardarHbYBolsa_(updatesLocal, payloadBackend);
-  showAppToast((!tieneHb && !tieneBolsa && cambioExcluidos) ? 'Días exceptuados actualizados' : 'Saldo actualizado');
+  if (!tieneHb && !tieneBolsa && cambioExcluidos) {
+    showAppToast('Días exceptuados actualizados');
+  } else if (limpiarGastos) {
+    showAppToast('Saldo actualizado y gastos anteriores limpiados');
+  } else {
+    showAppToast('Saldo actualizado');
+  }
 }
 
 async function handleVaciarBolsaAhorro() {
@@ -1869,7 +2054,7 @@ async function handleVaciarBolsaAhorro() {
     if (btn) {
       btn.textContent = '¿Confirmar vaciar?';
       btn.classList.remove('bg-white/15', 'hover:bg-white/25');
-      btn.classList.add('bg-[#d31818]', 'hover:bg-[#b91c1c]');
+      btn.classList.add('hb-vaciar-confirm');
     }
     if (vaciarBolsaTimer_) clearTimeout(vaciarBolsaTimer_);
     vaciarBolsaTimer_ = setTimeout(() => {
@@ -1997,25 +2182,45 @@ async function chequearCierreDia_() {
   }
 
   const ventana = [appState.lastProcessedDate].concat(getDiasActivos_());
-  const liquidHB = appState.homeBankingTotal - appState.bolsaTotal;
+  const bolsaEfectiva = Math.max(0, Number(appState.bolsaTotal) || 0);
+  const liquidHB = (Number(appState.homeBankingTotal) || 0) - bolsaEfectiva;
   const gastosPorFecha = {};
   ventana.forEach(f => { gastosPorFecha[f] = 0; });
 
-  let gastosEnVentana = 0;
+  let hayMovPostSyncAyer = false;
   appState.movimientos.forEach(m => {
-    if (m.fromBag) return;
+    if (!m || m.fromBag) return;
     const fechas = normalizarFechas_(m.fechasAfectadas);
+    if (fechas.includes(appState.lastProcessedDate) && !esMovimientoPrevioASyncHb_(m)) {
+      hayMovPostSyncAyer = true;
+    }
     fechas.forEach(f => {
       if (Object.prototype.hasOwnProperty.call(gastosPorFecha, f)) {
         gastosPorFecha[f] += m.montoPorFecha;
-        gastosEnVentana += m.montoPorFecha;
       }
     });
   });
 
-  const objetivoAyer = ventana.length > 0 ? (liquidHB + gastosEnVentana) / ventana.length : 0;
   const gastoAyer = gastosPorFecha[appState.lastProcessedDate] || 0;
-  const diferencia = objetivoAyer - gastoAyer;
+  let syncedHoyLocal = false;
+  if (appState.hbSyncedAt) {
+    const dSync = new Date(appState.hbSyncedAt);
+    if (!Number.isNaN(dSync.getTime())) {
+      syncedHoyLocal = formatearFechaISOLocal_(dSync) >= hoyStr;
+    }
+  }
+
+  let diferencia = 0;
+  if (!(syncedHoyLocal && !hayMovPostSyncAyer)) {
+    const gastosSinAyer = Object.assign({}, gastosPorFecha);
+    gastosSinAyer[appState.lastProcessedDate] = 0;
+    const liquidAntesDeAyer = liquidHB + gastoAyer;
+    const repartoAyer = resolverRepartoConPisoCero_(ventana, liquidAntesDeAyer, gastosSinAyer);
+    const presupuestoBaseAyer = Object.prototype.hasOwnProperty.call(repartoAyer.disponiblePorFecha, appState.lastProcessedDate)
+      ? repartoAyer.disponiblePorFecha[appState.lastProcessedDate]
+      : repartoAyer.nivelAgua;
+    diferencia = presupuestoBaseAyer - gastoAyer;
+  }
 
   if (Math.abs(diferencia) < 1) {
     const resultado = await callBackendConSync('resolverCierreDia', { decision: 'redistribuir', tipo: 'sobrante', monto: 0 });
@@ -2432,10 +2637,45 @@ async function handleFormSubmit() {
 
   if (!fechasAfectadas.length) { showAppToast('Seleccioná al menos una fecha para este gasto', true); return; }
 
+  const hbSettled = existingMov ? esMovimientoPrevioASyncHb_(existingMov) : false;
+  const bolsaSettled = existingMov && existingMov.fromBag ? esMovimientoPrevioASyncBolsa_(existingMov) : false;
+  const prevMonto = existingMov ? (Number(existingMov.monto) || 0) : 0;
+  const tempBolsa = (Number(appState.bolsaTotal) || 0) + ((existingMov && existingMov.fromBag && !bolsaSettled) ? prevMonto : 0);
+
+  if (fromBag && !(existingMov && existingMov.fromBag && bolsaSettled) && (tempBolsa - monto < -0.005)) {
+    showAppToast('Ahorros insuficientes para cubrir este gasto', true);
+    return;
+  }
+
   toggleModal(false);
 
   // Update Optimista
+  const tsLocal = generarTimestampPostSyncLocal_();
   const idMov = idToSave || generarIdMovimientoLocal_();
+  const postHbSyncFinal = existingMov ? !hbSettled : true;
+  if (existingMov) {
+    if (!hbSettled) appState.homeBankingTotal += prevMonto;
+    if (!hbSettled) appState.homeBankingTotal -= monto;
+  } else {
+    appState.homeBankingTotal -= monto;
+  }
+
+  let postBolsaSyncFinal = false;
+  let bolsaAplicadoEnFinal = '';
+  if (!fromBag) {
+    appState.bolsaTotal = tempBolsa;
+  } else if (existingMov && existingMov.fromBag && bolsaSettled) {
+    appState.bolsaTotal = tempBolsa;
+    bolsaAplicadoEnFinal = existingMov.bolsaAplicadoEn || existingMov.creadoEn || '';
+    postBolsaSyncFinal = false;
+  } else {
+    appState.bolsaTotal = Math.max(0, tempBolsa - monto);
+    bolsaAplicadoEnFinal = (!existingMov || !existingMov.fromBag)
+      ? tsLocal
+      : (existingMov.bolsaAplicadoEn || existingMov.creadoEn || tsLocal);
+    postBolsaSyncFinal = true;
+  }
+
   const nuevoMov = {
     id: idMov,
     tipo: subtypeToSave,
@@ -2444,23 +2684,21 @@ async function handleFormSubmit() {
     montoPorFecha: monto / fechasAfectadas.length,
     descripcion: descripcion,
     usuario: userToSave,
-    fromBag: fromBag
+    fromBag: fromBag,
+    creadoEn: existingMov ? (existingMov.creadoEn || '') : tsLocal,
+    bolsaAplicadoEn: bolsaAplicadoEnFinal,
+    _postHbSync: postHbSyncFinal,
+    _postBolsaSync: postBolsaSyncFinal
   };
 
   const idx = appState.movimientos.findIndex(x => String(x.id) === String(idMov));
   if (idx !== -1) {
-    const movAnterior = appState.movimientos[idx];
-    appState.homeBankingTotal += movAnterior.monto;
-    if (movAnterior.fromBag) appState.bolsaTotal += movAnterior.monto;
     appState.movimientos[idx] = nuevoMov;
   } else {
     appState.movimientos.push(nuevoMov);
   }
 
   ++diarioLoadToken_;
-  appState.homeBankingTotal -= monto;
-  if (fromBag) appState.bolsaTotal -= monto;
-
   guardarCacheDiarioLocal_();
   renderMicroView();
 
@@ -2477,7 +2715,6 @@ async function handleFormSubmit() {
     fromBag: fromBag,
     disponibleHoyTexto: disponibleHoyTexto
   })
-    .then(() => recargarEstadoDiario_(false))
     .catch(err => console.error('Error sincronizando movimiento:', err));
 }
 
@@ -2489,8 +2726,12 @@ async function deleteCurrentEditingTransaction() {
   const movExistente = appState.movimientos.find(x => String(x.id) === String(idToDelete));
   if (movExistente) {
     ++diarioLoadToken_;
-    appState.homeBankingTotal += movExistente.monto;
-    if (movExistente.fromBag) appState.bolsaTotal += movExistente.monto;
+    if (!esMovimientoPrevioASyncHb_(movExistente)) {
+      appState.homeBankingTotal += movExistente.monto;
+    }
+    if (movExistente.fromBag && !esMovimientoPrevioASyncBolsa_(movExistente)) {
+      appState.bolsaTotal += movExistente.monto;
+    }
     appState.movimientos = appState.movimientos.filter(x => String(x.id) !== String(idToDelete));
     guardarCacheDiarioLocal_();
     renderMicroView();
@@ -2500,10 +2741,10 @@ async function deleteCurrentEditingTransaction() {
 
   callBackendBackground('eliminarMovimiento', {
     id: idToDelete,
+    fromBag: Boolean(movExistente && movExistente.fromBag),
     usuario: appState.activeUser,
     disponibleHoyTexto: disponibleHoyTexto
   })
-    .then(() => recargarEstadoDiario_(false))
     .catch(err => console.error('Error sincronizando eliminación de movimiento:', err));
 }
 
@@ -2515,9 +2756,10 @@ function openBudgetAuditModal(targetDay) {
   const fecha = targetDay === 'tomorrow' ? formatearFechaISOLocal_(sumarDiasLocal_(new Date(), 1)) : hoyISO_();
   const comp = calcularComposicion_();
   const excluido = esDiaExcluido_(fecha);
+  const saturado = !!(comp.saturados && comp.saturados[fecha]);
   const gastoDelDia = comp.gastosPorFecha[fecha] || 0;
   const baseDia = excluido ? 0 : comp.objetivoBase;
-  const disponible = excluido ? 0 : (comp.objetivoBase - gastoDelDia);
+  const disponible = excluido ? 0 : presupuestoParaFecha_(fecha, comp);
 
   const auditTitle = document.getElementById('audit-title');
   const auditSubtitle = document.getElementById('audit-subtitle');
@@ -2537,6 +2779,10 @@ function openBudgetAuditModal(targetDay) {
   let html = '<div class="flex justify-between items-baseline py-2 border-b border-white/20">' +
     '<span class="text-base font-bold text-white">' + (excluido ? 'Presupuesto base (exceptuado):' : 'Presupuesto base:') + '</span>' +
     '<span class="text-base font-bold text-white">' + formatearMoneda_(baseDia) + '</span></div>';
+
+  if (saturado && !excluido) {
+    html += '<p class="hb-audit-covered">Presupuesto cubierto ($ 0,00 disp. · el resto sigue protegido)</p>';
+  }
 
   if (movimientosDelDia.length) {
     html += movimientosDelDia.map(m => {
@@ -2627,7 +2873,7 @@ function renderFutureDaysList_() {
   cont.innerHTML = futuros.map(fecha => {
     const excluido = esDiaExcluido_(fecha);
     const gasto = comp.gastosPorFecha[fecha] || 0;
-    const disponible = excluido ? 0 : (comp.objetivoBase - gasto);
+    const disponible = excluido ? 0 : presupuestoParaFecha_(fecha, comp);
     const movs = appState.movimientos.filter(m => {
       if (m.fromBag) return false;
       const fechas = normalizarFechas_(m.fechasAfectadas);
@@ -2791,10 +3037,29 @@ function intentarSalirAppOBack_(desdePopState) {
   }
 }
 
+function esPantallaRaizParaSalida_() {
+  const current = getCurrentScreenState();
+  if (current === 'MICRO_HOME') return true;
+  if (current === 'MODAL') {
+    const activeOverlays = Array.from(document.querySelectorAll('.modal-overlay.active, .modal.active'));
+    const hasDismissible = activeOverlays.some(m => m && m.id !== 'day-change-modal' && m.id !== 'access-key-modal');
+    if (hasDismissible) return false;
+    const hbModal = document.getElementById('hb-modal');
+    const auditModal = document.getElementById('budget-audit-modal');
+    const futureModal = document.getElementById('future-days-modal');
+    const panelAdd = document.getElementById('micro-panel-add');
+    const hasSubview = (hbModal && !hbModal.classList.contains('hidden')) ||
+      (auditModal && !auditModal.classList.contains('hidden')) ||
+      (futureModal && !futureModal.classList.contains('hidden')) ||
+      (panelAdd && !panelAdd.classList.contains('hidden'));
+    return !hasSubview;
+  }
+  return false;
+}
+
 function handleBackNavigationAction_(desdePopState) {
   if (isExitingApp_) return;
-  const current = getCurrentScreenState();
-  if (current === 'MICRO_HOME') {
+  if (esPantallaRaizParaSalida_()) {
     const now = Date.now();
     if (lastBackPressTime > 0 && (now - lastBackPressTime < 2000)) {
       lastBackPressTime = 0;
@@ -2815,6 +3080,27 @@ function handleBackNavigationAction_(desdePopState) {
       try { history.pushState({ page: 'home_guard' }, ''); } catch (err) {}
     }
   }
+}
+
+if (typeof window !== 'undefined') {
+  window.__handleNativeBack = function() {
+    if (isExitingApp_) return 'EXIT';
+    if (esPantallaRaizParaSalida_()) {
+      const now = Date.now();
+      if (lastBackPressTime > 0 && (now - lastBackPressTime < 2000)) {
+        lastBackPressTime = 0;
+        isExitingApp_ = true;
+        setTimeout(() => { isExitingApp_ = false; }, 1500);
+        return 'EXIT';
+      }
+      lastBackPressTime = now;
+      showAppToast('Presioná dos veces seguidas para salir', false, 2000);
+      return 'HANDLED';
+    }
+    lastBackPressTime = 0;
+    closeTopActiveLayer_();
+    return 'HANDLED';
+  };
 }
 
 function initAndroidBackHistory_() {
@@ -3137,17 +3423,37 @@ function normalizarDiasRestantesLocal_(raw) {
   return out.sort();
 }
 
-function normalizarMovimientosLocal_(raw) {
+function normalizarMovimientosLocal_(raw, preserveLocalFlags, hbSyncRef, bolsaSyncRef) {
   if (!Array.isArray(raw)) return [];
+  const hbSync = String(hbSyncRef !== undefined ? (hbSyncRef || '') : (appState.hbSyncedAt || '')).trim();
+  const bolsaRaw = String(bolsaSyncRef !== undefined ? (bolsaSyncRef || '') : (appState.bolsaSyncedAt || '')).trim();
+  const effBolsaSync = !hbSync ? bolsaRaw : (!bolsaRaw ? hbSync : (hbSync > bolsaRaw ? hbSync : bolsaRaw));
+
   return raw
     .filter(m => m && typeof m === 'object')
-    .map(m => Object.assign({}, m, {
-      monto: Number.isFinite(Number(m.monto)) ? Number(m.monto) : 0,
-      montoPorFecha: Number.isFinite(Number(m.montoPorFecha)) ? Number(m.montoPorFecha) : 0,
-      fechasAfectadas: normalizarFechas_(m.fechasAfectadas),
-      usuario: normalizarUsuarioLocal_(m.usuario, appState.activeUser || 'Brian'),
-      fromBag: !!m.fromBag
-    }));
+    .map(m => {
+      const fromBag = !!m.fromBag;
+      const creadoEn = m.creadoEn ? String(m.creadoEn).trim() : '';
+      const bolsaAplicadoEn = m.bolsaAplicadoEn ? String(m.bolsaAplicadoEn).trim() : '';
+      const derivedPostHb = !hbSync || Boolean(creadoEn && creadoEn > hbSync);
+      const bagStamp = bolsaAplicadoEn || creadoEn;
+      const derivedPostBolsa = fromBag ? (!effBolsaSync || Boolean(bagStamp && bagStamp > effBolsaSync)) : false;
+      const postHbSync = (preserveLocalFlags && typeof m._postHbSync === 'boolean') ? m._postHbSync : derivedPostHb;
+      const postBolsaSync = fromBag
+        ? ((preserveLocalFlags && typeof m._postBolsaSync === 'boolean') ? m._postBolsaSync : derivedPostBolsa)
+        : false;
+      return Object.assign({}, m, {
+        monto: Number.isFinite(Number(m.monto)) ? Number(m.monto) : 0,
+        montoPorFecha: Number.isFinite(Number(m.montoPorFecha)) ? Number(m.montoPorFecha) : 0,
+        fechasAfectadas: normalizarFechas_(m.fechasAfectadas),
+        usuario: normalizarUsuarioLocal_(m.usuario, appState.activeUser || 'Brian'),
+        fromBag: fromBag,
+        creadoEn: creadoEn,
+        bolsaAplicadoEn: bolsaAplicadoEn,
+        _postHbSync: postHbSync,
+        _postBolsaSync: postBolsaSync
+      });
+    });
 }
 
 function cargarCacheDiarioLocal_() {
@@ -3162,10 +3468,16 @@ function cargarCacheDiarioLocal_() {
     if (parsed.bolsaTotal !== undefined && Number.isFinite(Number(parsed.bolsaTotal))) {
       appState.bolsaTotal = Number(parsed.bolsaTotal);
     }
+    const hbSyncRef = parsed.hbSyncedAt ? String(parsed.hbSyncedAt).trim() : null;
+    const bolsaSyncRef = parsed.bolsaSyncedAt ? String(parsed.bolsaSyncedAt).trim() : null;
+    appState.hbSyncedAt = hbSyncRef;
+    appState.bolsaSyncedAt = bolsaSyncRef;
     if (parsed.diaCobro !== undefined) appState.diaCobro = parsed.diaCobro;
     if (Array.isArray(parsed.diasRestantes)) appState.diasRestantes = normalizarDiasRestantesLocal_(parsed.diasRestantes);
     if (Array.isArray(parsed.diasExcluidos)) appState.diasExcluidos = normalizarDiasExcluidosLocal_(parsed.diasExcluidos);
-    if (Array.isArray(parsed.movimientos)) appState.movimientos = normalizarMovimientosLocal_(parsed.movimientos);
+    if (Array.isArray(parsed.movimientos)) {
+      appState.movimientos = normalizarMovimientosLocal_(parsed.movimientos, true, hbSyncRef, bolsaSyncRef);
+    }
     if (Array.isArray(parsed.listaCompras)) appState.listaCompras = normalizarListaCompras_(parsed.listaCompras);
     if (parsed.lastProcessedDate !== undefined) appState.lastProcessedDate = normalizarFechaConfig_(parsed.lastProcessedDate, hoyISO_());
     if (parsed.whatsappConfigured !== undefined) appState.whatsappConfigured = !!parsed.whatsappConfigured;
@@ -3179,10 +3491,14 @@ function aplicarEstadoDiario_(data) {
   if (!data || typeof data !== 'object') return;
   if (Number.isFinite(Number(data.homeBankingTotal))) appState.homeBankingTotal = Number(data.homeBankingTotal);
   if (Number.isFinite(Number(data.bolsaTotal))) appState.bolsaTotal = Number(data.bolsaTotal);
+  const hbSyncRef = data.hbSyncedAt ? String(data.hbSyncedAt).trim() : null;
+  const bolsaSyncRef = data.bolsaSyncedAt ? String(data.bolsaSyncedAt).trim() : null;
+  appState.hbSyncedAt = hbSyncRef;
+  appState.bolsaSyncedAt = bolsaSyncRef;
   appState.diaCobro = data.diaCobro;
   appState.diasRestantes = normalizarDiasRestantesLocal_(data.diasRestantes);
   appState.diasExcluidos = normalizarDiasExcluidosLocal_(data.diasExcluidos);
-  appState.movimientos = normalizarMovimientosLocal_(data.movimientos);
+  appState.movimientos = normalizarMovimientosLocal_(data.movimientos, false, hbSyncRef, bolsaSyncRef);
   if (Array.isArray(data.listaCompras) && !hasPendingShoppingBatch_() && !hasQueuedShoppingSync_()) {
     appState.listaCompras = normalizarListaCompras_(data.listaCompras);
   }
@@ -3199,7 +3515,7 @@ function aplicarEstadoDiario_(data) {
 }
 
 async function recargarEstadoDiario_(conToast) {
-  if (authPaused_ || !getStoredAccessKey_() || pendingSyncCount > 0 || getPendingSyncQueue_().length > 0 || hasPendingShoppingBatch_()) return;
+  if (authPaused_ || !getStoredAccessKey_() || pendingSyncCount > 0 || isProcessingSyncQueue_ || getPendingSyncQueue_().length > 0 || hasPendingShoppingBatch_()) return;
   const miToken = ++diarioLoadToken_;
   try {
     if (!appState.lastProcessedDate && miToken === diarioLoadToken_ && cargarCacheDiarioLocal_()) {
@@ -3209,7 +3525,7 @@ async function recargarEstadoDiario_(conToast) {
 
   try {
     const data = conToast === false ? await callBackend('getEstadoDiario', {}) : await callBackendConSync('getEstadoDiario', {});
-    if (miToken !== diarioLoadToken_ || pendingSyncCount > 0 || getPendingSyncQueue_().length > 0 || hasPendingShoppingBatch_()) return;
+    if (miToken !== diarioLoadToken_ || pendingSyncCount > 0 || isProcessingSyncQueue_ || getPendingSyncQueue_().length > 0 || hasPendingShoppingBatch_()) return;
     aplicarEstadoDiario_(data);
   } catch (err) {
     if (miToken === diarioLoadToken_) {
@@ -3252,6 +3568,7 @@ async function manualRefreshDiario_() {
       miToken !== diarioLoadToken_ ||
       authPaused_ ||
       pendingSyncCount > 0 ||
+      isProcessingSyncQueue_ ||
       getPendingSyncQueue_().length > 0 ||
       hasPendingShoppingBatch_()
     ) {
@@ -3597,7 +3914,7 @@ function solicitarRecargaSuave_() {
       .catch(() => {});
     return;
   }
-  if (pendingSyncCount > 0 || getPendingSyncQueue_().length > 0 || isReloadingDiario_) return;
+  if (pendingSyncCount > 0 || isProcessingSyncQueue_ || getPendingSyncQueue_().length > 0 || isReloadingDiario_) return;
   const now = Date.now();
   if (now - lastAutoReloadTs_ < 8000) return;
 
@@ -4147,6 +4464,7 @@ function dispatchUiAction_(action, arg, triggerEl) {
     'open-message-modal': () => openMessageModal(),
     'open-budget-audit': () => openBudgetAuditModal(arg),
     'open-hb-modal': () => toggleHbModal(true),
+    'set-hb-tx-mode': () => setHbExpensesMode_(arg),
     'open-future-days-modal': () => toggleFutureDaysModal(true),
     'set-micro-subview': () => setMicroSubView(arg),
     'set-tx-subtype': () => setTxSubtype(arg),

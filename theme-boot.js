@@ -20,7 +20,12 @@
 
   var isReload = false;
   try {
-    if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('app_skip_splash_once') === '1') {
+    if (typeof navigator !== 'undefined' && /MultimillonariosNative\//.test(navigator.userAgent || '')) {
+      isReload = true;
+    }
+  } catch (e) {}
+  try {
+    if (!isReload && typeof sessionStorage !== 'undefined' && sessionStorage.getItem('app_skip_splash_once') === '1') {
       isReload = true;
       sessionStorage.removeItem('app_skip_splash_once');
     }

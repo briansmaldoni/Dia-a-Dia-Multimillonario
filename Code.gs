@@ -15,11 +15,11 @@ const SHEET_SCHEMAS = {
     types: { clave: 'string', valor: 'string' }
   },
   Movimientos: {
-    columns: ['id', 'tipo', 'fechasAfectadas', 'monto', 'montoPorFecha', 'descripcion', 'usuario', 'fromBag', 'creadoEn'],
+    columns: ['id', 'tipo', 'fechasAfectadas', 'monto', 'montoPorFecha', 'descripcion', 'usuario', 'fromBag', 'creadoEn', 'bolsaAplicadoEn'],
     types: {
       id: 'string', tipo: 'string', fechasAfectadas: 'json', monto: 'number',
       montoPorFecha: 'number', descripcion: 'string', usuario: 'string',
-      fromBag: 'boolean', creadoEn: 'string'
+      fromBag: 'boolean', creadoEn: 'string', bolsaAplicadoEn: 'string'
     }
   },
   Feriados: {
@@ -40,6 +40,8 @@ const GREEN_API_URL_REGEX_ = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?
 const ALLOWED_CONFIG_KEYS_ = Object.assign(Object.create(null), {
   homeBankingTotal: true,
   bolsaTotal: true,
+  hbSyncedAt: true,
+  bolsaSyncedAt: true,
   lastProcessedDate: true,
   diasExcluidos: true,
   listaCompras: true,
@@ -707,9 +709,9 @@ function sanitizarDescripcion_(raw, maxLen) {
 
 function normalizarDisponibleHoyTexto_(raw) {
   if (raw === undefined || raw === null) return '';
-  const s = String(raw).replace(/[\r\n\t]+/g, ' ').trim();
+  const s = String(raw).replace(/\u2212/g, '-').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!s || s.length > 28) return '';
-  return /^-?\$\s?[\d.,]{1,22}$/.test(s) ? s : '';
+  return /^(?:-\s?\$\s?|\$\s?-?\s?)[\d.,]{1,22}$/.test(s) ? s : '';
 }
 
 function hashSha256Hex_(str) {
@@ -742,6 +744,8 @@ function getEstadoDiario_() {
   return {
     homeBankingTotal: getConfigNumero_(cfg, 'homeBankingTotal', 0),
     bolsaTotal: getConfigNumero_(cfg, 'bolsaTotal', 0),
+    hbSyncedAt: String(cfg.hbSyncedAt || '').trim() || null,
+    bolsaSyncedAt: String(cfg.bolsaSyncedAt || '').trim() || null,
     lastProcessedDate: cfg.lastProcessedDate || null,
     diaCobro: diasInfo.diaCobro,
     diasRestantes: diasInfo.fechas,
@@ -750,6 +754,65 @@ function getEstadoDiario_() {
     listaCompras: Array.isArray(listaRaw) ? listaRaw : [],
     whatsappConfigured: whatsappConfigured
   };
+}
+
+function generarTimestampPostSync_(hbSyncedAt, bolsaSyncedAt) {
+  let maxMs = Date.now();
+  const hbMs = hbSyncedAt ? Date.parse(String(hbSyncedAt)) : NaN;
+  const bolsaMs = bolsaSyncedAt ? Date.parse(String(bolsaSyncedAt)) : NaN;
+  if (Number.isFinite(hbMs) && hbMs >= maxMs) maxMs = hbMs + 1;
+  if (Number.isFinite(bolsaMs) && bolsaMs >= maxMs) maxMs = bolsaMs + 1;
+  return new Date(maxMs).toISOString();
+}
+
+function getEffectiveBolsaSync_(hbSyncedAt, bolsaSyncedAt) {
+  const hb = String(hbSyncedAt || '').trim();
+  const bolsa = String(bolsaSyncedAt || '').trim();
+  if (!hb) return bolsa;
+  if (!bolsa) return hb;
+  return hb > bolsa ? hb : bolsa;
+}
+
+function esMovimientoLiquidadoHb_(mov, hbSyncedAt) {
+  const sync = String(hbSyncedAt || '').trim();
+  if (!sync || !mov) return false;
+  const stamp = String(mov.creadoEn || '').trim();
+  return !stamp || stamp <= sync;
+}
+
+function esMovimientoLiquidadoBolsa_(mov, hbSyncedAt, bolsaSyncedAt) {
+  if (!mov || !mov.fromBag) return false;
+  const sync = getEffectiveBolsaSync_(hbSyncedAt, bolsaSyncedAt);
+  if (!sync) return false;
+  const stamp = String(mov.bolsaAplicadoEn || mov.creadoEn || '').trim();
+  return !stamp || stamp <= sync;
+}
+
+function reescribirMovimientosFiltradosSinLock_(filasSobrevivientes) {
+  const sheet = getSheet_('Movimientos', true);
+  const schema = SHEET_SCHEMAS.Movimientos;
+  const numCols = schema.columns.length;
+  const prevLastRow = sheet.getLastRow();
+  const maxCols = sheet.getMaxColumns();
+  if (maxCols < numCols) {
+    sheet.insertColumnsAfter(maxCols, numCols - maxCols);
+  }
+  const rows = (filasSobrevivientes || []).map(f => filaDesdeObjeto_('Movimientos', f));
+  if (rows.length > 0) {
+    const maxRows = sheet.getMaxRows();
+    if (maxRows < rows.length + 1) {
+      sheet.insertRowsAfter(maxRows, rows.length + 1 - maxRows);
+    }
+    aplicarFormatoTextoColumnas_(sheet, 'Movimientos', 2, rows.length);
+    sheet.getRange(2, 1, rows.length, numCols).setValues(rows);
+    if (prevLastRow > rows.length + 1) {
+      sheet.getRange(rows.length + 2, 1, prevLastRow - (rows.length + 1), Math.max(sheet.getLastColumn(), numCols)).clearContent();
+    }
+  } else if (prevLastRow >= 2) {
+    sheet.getRange(2, 1, prevLastRow - 1, Math.max(sheet.getLastColumn(), numCols)).clearContent();
+  }
+  SpreadsheetApp.flush();
+  invalidarCacheSheet_('Movimientos');
 }
 
 function guardarMovimiento_(data) {
@@ -840,17 +903,42 @@ function guardarMovimiento_(data) {
       return limpiarFilaParaCliente_(movExistente);
     }
 
-    if (movExistente) {
-      hbTotal += (Number(movExistente.monto) || 0);
-      if (movExistente.fromBag) {
-        bolsaTotal += (Number(movExistente.monto) || 0);
-      }
+    const hbSyncedAt = String(cfg.hbSyncedAt || '').trim();
+    const bolsaSyncedAt = String(cfg.bolsaSyncedAt || '').trim();
+    const prevMonto = movExistente ? (Number(movExistente.monto) || 0) : 0;
+    const hbSettled = movExistente ? esMovimientoLiquidadoHb_(movExistente, hbSyncedAt) : false;
+    const bolsaSettled = movExistente ? esMovimientoLiquidadoBolsa_(movExistente, hbSyncedAt, bolsaSyncedAt) : false;
+
+    if (movExistente && !hbSettled) {
+      hbTotal += prevMonto;
+    }
+    if (!movExistente || !hbSettled) {
+      hbTotal -= nuevoMonto;
     }
 
-    hbTotal -= nuevoMonto;
-    if (nuevoFromBag) {
-      bolsaTotal -= nuevoMonto;
+    const tempBolsa = bolsaTotal + ((movExistente && movExistente.fromBag && !bolsaSettled) ? prevMonto : 0);
+    const postSyncTs = generarTimestampPostSync_(hbSyncedAt, bolsaSyncedAt);
+    let nuevoBolsaAplicadoEn = '';
+
+    if (!nuevoFromBag) {
+      bolsaTotal = tempBolsa;
+      nuevoBolsaAplicadoEn = '';
+    } else if (movExistente && movExistente.fromBag && bolsaSettled) {
+      bolsaTotal = tempBolsa;
+      nuevoBolsaAplicadoEn = String(movExistente.bolsaAplicadoEn || movExistente.creadoEn || '').trim();
+    } else {
+      if (tempBolsa - nuevoMonto < -0.005) {
+        throw crearErrorApp_('VALIDATION_ERROR', 'Ahorros insuficientes para cubrir este gasto');
+      }
+      bolsaTotal = Math.max(0, tempBolsa - nuevoMonto);
+      nuevoBolsaAplicadoEn = (!movExistente || !movExistente.fromBag)
+        ? postSyncTs
+        : (String(movExistente.bolsaAplicadoEn || movExistente.creadoEn || '').trim() || postSyncTs);
     }
+
+    const creadoEnFinal = movExistente
+      ? (movExistente.creadoEn || '')
+      : postSyncTs;
 
     obj = {
       id: id,
@@ -861,7 +949,8 @@ function guardarMovimiento_(data) {
       descripcion: descripcion,
       usuario: usuario,
       fromBag: nuevoFromBag,
-      creadoEn: (movExistente && movExistente.creadoEn) ? movExistente.creadoEn : new Date().toISOString()
+      creadoEn: creadoEnFinal,
+      bolsaAplicadoEn: nuevoBolsaAplicadoEn
     };
 
     const actualizado = movExistente ? actualizarFilaPorId_('Movimientos', id, obj) : false;
@@ -932,10 +1021,15 @@ function eliminarMovimiento_(payload) {
       const cfg = leerConfig_(true);
       let hbTotal = getConfigNumero_(cfg, 'homeBankingTotal', 0);
       let bolsaTotal = getConfigNumero_(cfg, 'bolsaTotal', 0);
+      const hbSyncedAt = String(cfg.hbSyncedAt || '').trim();
+      const bolsaSyncedAt = String(cfg.bolsaSyncedAt || '').trim();
+      const prevMonto = Number(movExistente.monto) || 0;
 
-      hbTotal += (Number(movExistente.monto) || 0);
-      if (movExistente.fromBag) {
-        bolsaTotal += (Number(movExistente.monto) || 0);
+      if (!esMovimientoLiquidadoHb_(movExistente, hbSyncedAt)) {
+        hbTotal += prevMonto;
+      }
+      if (movExistente.fromBag && !esMovimientoLiquidadoBolsa_(movExistente, hbSyncedAt, bolsaSyncedAt)) {
+        bolsaTotal += prevMonto;
       }
 
       borrado = borrarFilaPorId_('Movimientos', id);
@@ -974,6 +1068,7 @@ function actualizarHB_(payload) {
   lock.waitLock(10000);
   try {
     invalidarCacheSheet_('Config');
+    invalidarCacheSheet_('Movimientos');
     const cfgActual = leerConfig_(true);
     const feriadosExtra = leerFilas_('Feriados', true);
     const hoy = new Date();
@@ -1008,18 +1103,56 @@ function actualizarHB_(payload) {
       );
       cambios.diasExcluidos = JSON.stringify(normalizarDiasExcluidos_(excluidosSolicitados.concat(historicosPreservados)));
     }
+
+    const tieneHb = Object.prototype.hasOwnProperty.call(cambios, 'homeBankingTotal');
+    const tieneBolsa = Object.prototype.hasOwnProperty.call(cambios, 'bolsaTotal');
+    const limpiarGastos = Boolean(tieneHb && payload && payload.limpiarGastos === true);
+    const ahoraIso = new Date().toISOString();
+
+    if (tieneHb) {
+      cambios.hbSyncedAt = ahoraIso;
+    }
+    if (tieneBolsa) {
+      cambios.bolsaSyncedAt = ahoraIso;
+    }
+    if (limpiarGastos) {
+      cambios.lastProcessedDate = formatearFechaISO_(hoy);
+    }
+
     if (Object.keys(cambios).length > 0) {
       escribirConfigSinLock_(cambios);
     }
+
+    if (tieneHb) {
+      const filasMov = leerFilas_('Movimientos', true);
+      const cutoffPasado = (lastProcessedNorm && lastProcessedNorm < ayerStr) ? lastProcessedNorm : ayerStr;
+      const sobrevivientes = limpiarGastos
+        ? filasMov.filter(m => Boolean(m && m.fromBag))
+        : filasMov.filter(m => {
+            if (!m || m.fromBag) return true;
+            const fechas = Array.isArray(m.fechasAfectadas) ? m.fechasAfectadas : [];
+            if (!fechas.length) return true;
+            return !fechas.every(f => String(f || '') <= cutoffPasado);
+          });
+      if (sobrevivientes.length !== filasMov.length) {
+        reescribirMovimientosFiltradosSinLock_(sobrevivientes);
+      }
+    }
+
     const cfg = leerConfig_(true);
+    const lastProcessedActual = String(cfg.lastProcessedDate || '').trim();
     const rawExcluidos = normalizarDiasExcluidos_(parseJsonConfig_(cfg.diasExcluidos));
     const diasExcluidos = rawExcluidos.filter(f =>
-      diasInfo.fechas.indexOf(f) !== -1 || f === ayerStr || (lastProcessedNorm && f === lastProcessedNorm)
+      diasInfo.fechas.indexOf(f) !== -1 || f === ayerStr || (lastProcessedActual && f === lastProcessedActual)
     );
     return {
       homeBankingTotal: getConfigNumero_(cfg, 'homeBankingTotal', 0),
       bolsaTotal: getConfigNumero_(cfg, 'bolsaTotal', 0),
-      diasExcluidos: diasExcluidos
+      diasExcluidos: diasExcluidos,
+      hbSyncedAt: String(cfg.hbSyncedAt || '').trim() || null,
+      bolsaSyncedAt: String(cfg.bolsaSyncedAt || '').trim() || null,
+      lastProcessedDate: lastProcessedActual || null,
+      limpiarGastos: limpiarGastos
     };
   } finally {
     lock.releaseLock();

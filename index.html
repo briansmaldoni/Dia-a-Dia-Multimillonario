@@ -275,14 +275,32 @@
             </div>
             <p id="hb-days-label" class="text-xs theme-text-muted"></p>
 
+            <div id="hb-expenses-mode-box" class="hb-mode-box hidden">
+              <p id="hb-expenses-mode-label" class="hb-mode-label">Gastos ya cargados</p>
+              <div class="hb-mode-group" role="group" aria-labelledby="hb-expenses-mode-label">
+                <button type="button" id="btn-hb-keep-tx" class="hb-mode-pill"
+                  data-action="set-hb-tx-mode" data-arg="keep" aria-pressed="true">
+                  Mantener gastos
+                </button>
+                <button type="button" id="btn-hb-clear-tx" class="hb-mode-pill"
+                  data-action="set-hb-tx-mode" data-arg="clear" aria-pressed="false">
+                  Limpiar gastos
+                </button>
+              </div>
+            </div>
+
             <div id="hb-budget-preview" class="rounded-2xl bg-white/10 px-3.5 py-2.5 space-y-1">
               <div class="flex items-center justify-between text-xs">
-                <span class="theme-text-muted">Por día (sin gastos):</span>
+                <span id="hb-preview-daily-label" class="theme-text-muted">Base diaria (con gastos):</span>
                 <span id="hb-preview-daily-simple" class="font-bold text-white">$ 0,00</span>
               </div>
               <div class="flex items-center justify-between text-xs">
                 <span class="theme-text-muted">Disponible hoy:</span>
                 <span id="hb-preview-today-left" class="font-bold text-white">$ 0,00</span>
+              </div>
+              <div id="hb-preview-tomorrow-row" class="flex items-center justify-between text-xs">
+                <span class="theme-text-muted">Disponible mañana:</span>
+                <span id="hb-preview-tomorrow-left" class="font-bold text-white">$ 0,00</span>
               </div>
             </div>
 

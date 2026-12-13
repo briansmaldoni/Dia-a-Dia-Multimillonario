@@ -1,4 +1,4 @@
-const CACHE_NAME = 'multimillonarios-cache-v53';
+const CACHE_NAME = 'multimillonarios-cache-v54';
 const FONT_CACHE_NAME = 'multimillonarios-fonts-v1';
 const PRECACHE_URLS = [
   './',
