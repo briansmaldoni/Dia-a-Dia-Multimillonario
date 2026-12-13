@@ -3,6 +3,7 @@ package io.github.briansmaldoni.twa;
 import android.annotation.SuppressLint;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -17,6 +18,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowManager;
 import android.view.animation.AccelerateDecelerateInterpolator;
 import android.webkit.CookieManager;
 import android.webkit.ServiceWorkerClient;
@@ -55,54 +57,86 @@ public class LauncherActivity extends ComponentActivity {
     private static final String APP_URL = "https://briansmaldoni.github.io/Dia-a-Dia-Multimillonario/";
     private static final String ALLOWED_HOST = "briansmaldoni.github.io";
     private static final String ALLOWED_PATH_PREFIX = "/Dia-a-Dia-Multimillonario";
-    private static final String NATIVE_UA_SUFFIX = " MultimillonariosNative/2.0";
+    private static final String NATIVE_UA_SUFFIX = " MultimillonariosNative/2.1";
 
-    private static final int COLOR_BG = 0xFFF3F7F6;
-    private static final int COLOR_PRIMARY = 0xFF536460;
-    private static final int COLOR_TEXT = 0xFF182220;
-    private static final int COLOR_TEXT_MUTED = 0xFF52635F;
+    private static final String PREFS_NAME = "multimillonarios_theme";
+    private static final String KEY_TOP_COLOR = "top_bar_color";
+    private static final String KEY_BOTTOM_COLOR = "bottom_bar_color";
+
+    private static final int COLOR_WHITE = 0xFFFFFFFF;
+    private static final int COLOR_SPLASH_TITLE = 0xFF18181B;
+    private static final int COLOR_TEXT_MUTED = 0xFF52525B;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WebView webView;
+    private View topBarBgView;
+    private View bottomBarBgView;
     private FrameLayout splashOverlay;
     private LinearLayout errorOverlay;
 
+    private int currentTopColor = COLOR_WHITE;
+    private int currentBottomColor = COLOR_WHITE;
     private boolean splashDismissed = false;
     private boolean mainFrameError = false;
     private long lastBackPressMs = 0L;
 
     private final Runnable dismissRunnable = this::dismissSplash;
-    private final Runnable barSyncRunnable = this::syncSystemBarsFromCss;
+    private final Runnable barSyncFastRunnable = () -> syncSystemBarsFromCss(null);
+    private final Runnable barSyncRunnable = () -> syncSystemBarsFromCss(null);
 
     @SuppressLint("ClickableViewAccessibility")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        configureSystemBars(COLOR_BG, COLOR_PRIMARY);
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        currentTopColor = prefs.getInt(KEY_TOP_COLOR, COLOR_WHITE);
+        currentBottomColor = prefs.getInt(KEY_BOTTOM_COLOR, COLOR_WHITE);
+
+        configureEdgeToEdgeWindow();
 
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(COLOR_BG);
+        root.setBackgroundColor(COLOR_WHITE);
         disableForceDark(root);
 
         webView = new WebView(this);
-        webView.setBackgroundColor(COLOR_BG);
+        webView.setBackgroundColor(COLOR_WHITE);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         disableForceDark(webView);
         configureWebView(webView);
 
         webView.setOnTouchListener((v, event) -> {
             if (event != null && event.getActionMasked() == MotionEvent.ACTION_UP) {
+                mainHandler.removeCallbacks(barSyncFastRunnable);
                 mainHandler.removeCallbacks(barSyncRunnable);
-                mainHandler.postDelayed(barSyncRunnable, 180L);
+                mainHandler.postDelayed(barSyncFastRunnable, 24L);
+                mainHandler.postDelayed(barSyncRunnable, 200L);
             }
             return false;
         });
 
-        FrameLayout.LayoutParams webParams = new FrameLayout.LayoutParams(
+        root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
-        );
-        root.addView(webView, webParams);
+        ));
+
+        topBarBgView = new View(this);
+        topBarBgView.setBackgroundColor(currentTopColor);
+        disableForceDark(topBarBgView);
+        root.addView(topBarBgView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                Gravity.TOP
+        ));
+
+        bottomBarBgView = new View(this);
+        bottomBarBgView.setBackgroundColor(currentBottomColor);
+        disableForceDark(bottomBarBgView);
+        root.addView(bottomBarBgView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                Gravity.BOTTOM
+        ));
 
         errorOverlay = buildErrorOverlay();
         root.addView(errorOverlay, new FrameLayout.LayoutParams(
@@ -117,70 +151,141 @@ public class LauncherActivity extends ComponentActivity {
         ));
 
         ViewCompat.setOnApplyWindowInsetsListener(root, (v, windowInsets) -> {
-            Insets insets = windowInsets.getInsets(
-                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.ime()
+            Insets sysInsets = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
             );
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) webView.getLayoutParams();
-            if (lp.leftMargin != insets.left || lp.topMargin != insets.top
-                    || lp.rightMargin != insets.right || lp.bottomMargin != insets.bottom) {
-                lp.setMargins(insets.left, insets.top, insets.right, insets.bottom);
-                webView.setLayoutParams(lp);
+            Insets contentInsets = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars()
+                            | WindowInsetsCompat.Type.displayCutout()
+                            | WindowInsetsCompat.Type.ime()
+            );
+
+            FrameLayout.LayoutParams webLp = (FrameLayout.LayoutParams) webView.getLayoutParams();
+            if (webLp.leftMargin != contentInsets.left || webLp.topMargin != contentInsets.top
+                    || webLp.rightMargin != contentInsets.right || webLp.bottomMargin != contentInsets.bottom) {
+                webLp.setMargins(contentInsets.left, contentInsets.top, contentInsets.right, contentInsets.bottom);
+                webView.setLayoutParams(webLp);
             }
+
+            ViewGroup.LayoutParams topLp = topBarBgView.getLayoutParams();
+            if (topLp.height != sysInsets.top) {
+                topLp.height = sysInsets.top;
+                topBarBgView.setLayoutParams(topLp);
+            }
+
+            ViewGroup.LayoutParams bottomLp = bottomBarBgView.getLayoutParams();
+            if (bottomLp.height != sysInsets.bottom) {
+                bottomLp.height = sysInsets.bottom;
+                bottomBarBgView.setLayoutParams(bottomLp);
+            }
+
             errorOverlay.setPadding(
-                    dp(24) + insets.left,
-                    dp(24) + insets.top,
-                    dp(24) + insets.right,
-                    dp(24) + insets.bottom
+                    dp(24) + sysInsets.left,
+                    dp(24) + sysInsets.top,
+                    dp(24) + sysInsets.right,
+                    dp(24) + sysInsets.bottom
+            );
+            splashOverlay.setPadding(
+                    sysInsets.left,
+                    sysInsets.top,
+                    sysInsets.right,
+                    sysInsets.bottom
             );
             return WindowInsetsCompat.CONSUMED;
         });
 
         setContentView(root);
+        applySystemBarAppearance();
         setupBackNavigation();
         webView.loadUrl(APP_URL);
     }
 
-    private void configureSystemBars(int statusColor, int navColor) {
+    @SuppressWarnings("deprecation")
+    private void configureEdgeToEdgeWindow() {
         Window window = getWindow();
-        WindowCompat.setDecorFitsSystemWindows(window, false);
-        window.setStatusBarColor(statusColor);
-        window.setNavigationBarColor(navColor);
+        window.clearFlags(
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                        | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+        );
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.setNavigationBarDividerColor(navColor);
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+            window.setNavigationBarDividerColor(Color.TRANSPARENT);
         }
+
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            window.setNavigationBarContrastEnforced(false);
             window.setStatusBarContrastEnforced(false);
-        }
-        WindowInsetsControllerCompat controller =
-                WindowCompat.getInsetsController(window, window.getDecorView());
-        if (controller != null) {
-            controller.setAppearanceLightStatusBars(ColorUtils.calculateLuminance(statusColor) > 0.5);
-            controller.setAppearanceLightNavigationBars(ColorUtils.calculateLuminance(navColor) > 0.5);
+            window.setNavigationBarContrastEnforced(false);
         }
     }
 
-    private void syncSystemBarsFromCss() {
+    private void applySystemBarAppearance() {
+        Window window = getWindow();
+        WindowInsetsControllerCompat controller =
+                WindowCompat.getInsetsController(window, window.getDecorView());
+        if (controller == null) {
+            return;
+        }
+        boolean showingWhiteSurface = !splashDismissed
+                || (errorOverlay != null && errorOverlay.getVisibility() == View.VISIBLE);
+        if (showingWhiteSurface) {
+            controller.setAppearanceLightStatusBars(true);
+            controller.setAppearanceLightNavigationBars(true);
+            return;
+        }
+        controller.setAppearanceLightStatusBars(ColorUtils.calculateLuminance(currentTopColor) > 0.5);
+        controller.setAppearanceLightNavigationBars(ColorUtils.calculateLuminance(currentBottomColor) > 0.5);
+    }
+
+    private void syncSystemBarsFromCss(Runnable onSynced) {
         if (webView == null || mainFrameError) {
+            if (onSynced != null) {
+                onSynced.run();
+            }
             return;
         }
         webView.evaluateJavascript(
                 "(function(){try{var cs=getComputedStyle(document.documentElement);return [cs.getPropertyValue('--color-surface-header').trim(),cs.getPropertyValue('--color-primary').trim()];}catch(e){return null;}})()",
                 value -> {
-                    if (value == null || "null".equals(value)) {
-                        return;
-                    }
                     try {
-                        Object parsed = new JSONTokener(value).nextValue();
-                        if (parsed instanceof JSONArray) {
-                            JSONArray arr = (JSONArray) parsed;
-                            if (arr.length() >= 2) {
-                                int top = parseCssColor(arr.optString(0), COLOR_BG);
-                                int bottom = parseCssColor(arr.optString(1), COLOR_PRIMARY);
-                                configureSystemBars(top, bottom);
+                        if (value != null && !"null".equals(value)) {
+                            Object parsed = new JSONTokener(value).nextValue();
+                            if (parsed instanceof JSONArray) {
+                                JSONArray arr = (JSONArray) parsed;
+                                if (arr.length() >= 2) {
+                                    int top = parseCssColor(arr.optString(0), COLOR_WHITE);
+                                    int bottom = parseCssColor(arr.optString(1), currentBottomColor);
+                                    currentTopColor = top;
+                                    currentBottomColor = bottom;
+                                    if (topBarBgView != null) {
+                                        topBarBgView.setBackgroundColor(top);
+                                    }
+                                    if (bottomBarBgView != null) {
+                                        bottomBarBgView.setBackgroundColor(bottom);
+                                    }
+                                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                                            .edit()
+                                            .putInt(KEY_TOP_COLOR, top)
+                                            .putInt(KEY_BOTTOM_COLOR, bottom)
+                                            .apply();
+                                    applySystemBarAppearance();
+                                }
                             }
                         }
                     } catch (Exception ignored) {
+                    } finally {
+                        if (onSynced != null) {
+                            onSynced.run();
+                        }
                     }
                 }
         );
@@ -340,6 +445,7 @@ public class LauncherActivity extends ComponentActivity {
                 if (request != null && request.isForMainFrame()) {
                     mainFrameError = true;
                     errorOverlay.setVisibility(View.VISIBLE);
+                    applySystemBarAppearance();
                     dismissSplash();
                 }
             }
@@ -353,37 +459,68 @@ public class LauncherActivity extends ComponentActivity {
 
             @Override
             public void onPageFinished(WebView wv, String url) {
-                syncSystemBarsFromCss();
-                mainHandler.postDelayed(barSyncRunnable, 350L);
-                if (mainFrameError || splashDismissed) {
+                if (mainFrameError) {
                     return;
                 }
-                wv.postVisualStateCallback(1L, new WebView.VisualStateCallback() {
-                    @Override
-                    public void onComplete(long requestId) {
-                        mainHandler.postDelayed(dismissRunnable, 40L);
+                syncSystemBarsFromCss(() -> {
+                    mainHandler.postDelayed(barSyncRunnable, 350L);
+                    if (splashDismissed) {
+                        return;
                     }
+                    wv.postVisualStateCallback(1L, new WebView.VisualStateCallback() {
+                        @Override
+                        public void onComplete(long requestId) {
+                            mainHandler.postDelayed(dismissRunnable, 40L);
+                        }
+                    });
+                    mainHandler.postDelayed(dismissRunnable, 300L);
                 });
-                mainHandler.postDelayed(dismissRunnable, 650L);
+                mainHandler.postDelayed(dismissRunnable, 900L);
             }
         });
     }
 
     private FrameLayout buildSplashOverlay() {
         FrameLayout overlay = new FrameLayout(this);
-        overlay.setBackgroundColor(COLOR_BG);
+        overlay.setBackgroundColor(COLOR_WHITE);
         overlay.setClickable(true);
         overlay.setFocusable(true);
         disableForceDark(overlay);
+
+        LinearLayout centerBox = new LinearLayout(this);
+        centerBox.setOrientation(LinearLayout.VERTICAL);
+        centerBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        disableForceDark(centerBox);
 
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.splash_logo);
         logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         disableForceDark(logo);
 
-        int size = dp(268);
-        FrameLayout.LayoutParams logoParams = new FrameLayout.LayoutParams(size, size, Gravity.CENTER);
-        overlay.addView(logo, logoParams);
+        int size = dp(228);
+        centerBox.addView(logo, new LinearLayout.LayoutParams(size, size));
+
+        TextView title = new TextView(this);
+        title.setText("Día a Día Multimillonarios");
+        title.setTextColor(COLOR_SPLASH_TITLE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        titleLp.topMargin = dp(16);
+        centerBox.addView(title, titleLp);
+
+        FrameLayout.LayoutParams boxParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+        );
+        boxParams.leftMargin = dp(24);
+        boxParams.rightMargin = dp(24);
+        overlay.addView(centerBox, boxParams);
         return overlay;
     }
 
@@ -391,14 +528,14 @@ public class LauncherActivity extends ComponentActivity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER);
-        box.setBackgroundColor(COLOR_BG);
+        box.setBackgroundColor(COLOR_WHITE);
         box.setPadding(dp(28), dp(28), dp(28), dp(28));
         box.setVisibility(View.GONE);
         disableForceDark(box);
 
         TextView title = new TextView(this);
         title.setText("Sin conexión para la carga inicial");
-        title.setTextColor(COLOR_TEXT);
+        title.setTextColor(COLOR_SPLASH_TITLE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
@@ -417,22 +554,28 @@ public class LauncherActivity extends ComponentActivity {
         descLp.bottomMargin = dp(22);
         box.addView(desc, descLp);
 
+        int btnBg = currentBottomColor != COLOR_WHITE ? currentBottomColor : COLOR_SPLASH_TITLE;
+        int btnTextColor = ColorUtils.calculateLuminance(btnBg) > 0.5 ? COLOR_SPLASH_TITLE : COLOR_WHITE;
+
         Button retryBtn = new Button(this);
         retryBtn.setText("Reintentar");
         retryBtn.setAllCaps(false);
-        retryBtn.setTextColor(COLOR_BG);
+        retryBtn.setTextColor(btnTextColor);
         retryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         GradientDrawable pill = new GradientDrawable();
-        pill.setColor(COLOR_PRIMARY);
+        pill.setColor(btnBg);
         pill.setCornerRadius(dp(999));
         retryBtn.setBackground(pill);
         retryBtn.setPadding(dp(28), dp(12), dp(28), dp(12));
         retryBtn.setOnClickListener(v -> {
             errorOverlay.setVisibility(View.GONE);
             splashDismissed = false;
+            mainHandler.removeCallbacks(dismissRunnable);
+            splashOverlay.animate().cancel();
             splashOverlay.setAlpha(1f);
             splashOverlay.setClickable(true);
             splashOverlay.setVisibility(View.VISIBLE);
+            applySystemBarAppearance();
             webView.loadUrl(APP_URL);
         });
         box.addView(retryBtn, new LinearLayout.LayoutParams(
@@ -449,6 +592,7 @@ public class LauncherActivity extends ComponentActivity {
         }
         splashDismissed = true;
         mainHandler.removeCallbacks(dismissRunnable);
+        applySystemBarAppearance();
         splashOverlay.setClickable(false);
         splashOverlay.animate()
                 .alpha(0f)
@@ -523,7 +667,7 @@ public class LauncherActivity extends ComponentActivity {
         super.onResume();
         if (webView != null) {
             webView.onResume();
-            syncSystemBarsFromCss();
+            syncSystemBarsFromCss(null);
         }
     }
 

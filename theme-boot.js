@@ -82,11 +82,11 @@
             root.style.setProperty(key, val.trim());
           }
         });
-        var primary = vars['--color-primary'];
-        if (typeof primary === 'string' && HEX_VALUE_REGEX.test(primary.trim())) {
+        var surfaceHeader = vars['--color-surface-header'];
+        if (typeof surfaceHeader === 'string' && HEX_VALUE_REGEX.test(surfaceHeader.trim())) {
           var metas = document.querySelectorAll('meta[name="theme-color"]');
           metas.forEach(function (meta) {
-            meta.setAttribute('content', primary.trim());
+            meta.setAttribute('content', surfaceHeader.trim());
           });
         }
       }

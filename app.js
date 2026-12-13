@@ -1183,7 +1183,7 @@ function aplicarPaletaUsuario_(user) {
   });
 
   const metaThemes = document.querySelectorAll('meta[name="theme-color"]');
-  metaThemes.forEach(meta => meta.setAttribute('content', paleta.primary));
+  metaThemes.forEach(meta => meta.setAttribute('content', paleta.surface || '#FFFFFF'));
 
   try {
     localStorage.setItem('userPaletteVars_' + targetUser, JSON.stringify(vars));
