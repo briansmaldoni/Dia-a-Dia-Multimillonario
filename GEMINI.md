@@ -19,3 +19,11 @@
 - Nunca subir credenciales privadas, tokens ni claves secretas (por ejemplo `.clasprc.json`, `.env`, `APP_ACCESS_KEY`, `WEBHOOK_SECRET`, `greenApiToken_*` o `greenApiId_*`) a archivos del repositorio ni a `app.js`/`index.html`.
 - Los secretos de servidor (`APP_ACCESS_KEY`, `WEBHOOK_SECRET`, `greenApiToken_Brian`, `greenApiToken_Virginia`) viven **exclusivamente en `ScriptProperties` de Google Apps Script** (gestionados con `generarClaveAcceso`, `generarSecretoWebhook`, `configurarTokenGreenApi` y `migrarSecretosAProperties`). En la pestaña `Config` del Google Sheet van únicamente parámetros operativos no secretos (`whatsappGroupId`, `greenApiId_*`, `greenApiUrl_*`, saldos, `diasExcluidos`, `listaCompras`).
 - Mantener la carpeta local `.agents/` fuera del control de versiones (listada en `.gitignore`).
+
+## 5. Compilación Android APK Nativo (`android/` + GitHub Actions)
+- **Estándar:** Contenedor nativo de ventana única (`android/`) siguiendo el plugin global `pwa-android-apk-builder` (`compiling-pwa-android-apk` y `polishing-pwa-android-ux`).
+- **Identidad fija de firma e instalación:**
+  - `applicationId`: `io.github.briansmaldoni.twa`
+  - Versión actual publicada: `versionCode 3` · `versionName "2.1.0"` *(siempre incrementar `versionCode` de forma monótona al compilar un APK nuevo para actualizar sin desinstalar)*.
+  - Huella SHA-256 oficial del keystore: `38:BD:E9:9A:04:1A:BE:F9:50:E3:88:47:A6:1E:F0:51:82:A0:C5:44:42:ED:07:D8:2F:A7:3D:C5:E7:62:5D:E0`.
+- **Workflow y descarga:** Al modificar `android/**` o `.github/workflows/build-apk.yml` y hacer `git push origin main`, GitHub Actions ejecuta `Build Signed Android APK` usando los secretos `ANDROID_KEYSTORE_*` y verificar el artefacto antes de descargarlo en `Dia-a-Dia-Multimillonarios-APK/Dia-a-Dia-Multimillonarios.apk` *(gitignorado)*.
